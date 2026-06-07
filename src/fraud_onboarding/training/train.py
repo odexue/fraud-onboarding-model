@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 import mlflow
+import mlflow.data
 import mlflow.sklearn
 import numpy as np
 import pandas as pd
@@ -264,6 +265,21 @@ def train_from_dataframe(
             mlflow.log_artifact(str(data_source), artifact_path="dataset")
             mlflow.set_tag("dataset.source_path", str(data_source))
             mlflow.set_tag("dataset.filename", data_source.name)
+
+        ds_source = str(data_source) if data_source is not None else "in-memory"
+        ds_stem = data_source.stem if data_source is not None else "fraud_onboarding"
+        for split_name, x_split, y_split, ctx in (
+            ("train", x_train, y_train, "training"),
+            ("val", x_val, y_val, "validation"),
+            ("test", x_test, y_test, "evaluation"),
+        ):
+            ds = mlflow.data.from_pandas(
+                x_split.assign(**{label_col: y_split}),
+                source=ds_source,
+                name=f"{ds_stem}-{split_name}",
+                targets=label_col,
+            )
+            mlflow.log_input(ds, context=ctx)
 
         mlflow.log_metrics(
             {
