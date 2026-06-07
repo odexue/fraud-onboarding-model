@@ -1,0 +1,203 @@
+# Fraud Onboarding Model
+
+Production-ready training pipeline and inference service for detecting fraud during retail-bank customer onboarding.
+
+- **Data:** Faker-driven synthetic onboarding generator with realistic fraud patterns (synthetic identity, velocity rings, ATO proxies, mule signals).
+- **Model:** XGBoost as headline (with isotonic calibration), logistic regression as baseline.
+- **Tracking:** MLflow tracking server (v3.10.1) runs as a Docker container, brought up via `docker compose`. UI/API exposed on `http://localhost:5555`, including the Model Registry.
+- **Serving:** FastAPI with bearer-token auth, Prometheus metrics, structured JSON logs.
+- **Packaging:** `uv` for env/deps; `src/` layout; ruff + mypy + pytest.
+
+## Quickstart
+
+### 1. Install
+
+```bash
+uv sync --all-extras
+```
+
+### 2. Bring up the stack (MLflow + serving app)
+
+The MLflow tracking server runs as the official `ghcr.io/mlflow/mlflow:v3.10.1` container. The FastAPI app runs alongside it, reaching MLflow over the Docker network.
+
+```bash
+make compose-up      # create + start containers (first time)
+make compose-start   # resume after a stop (non-destructive)
+make compose-stop    # halt without removing — state survives
+make compose-logs    # follow logs
+make compose-status  # docker compose ps
+```
+
+Open the MLflow UI at <http://localhost:5555>.
+
+> **State warning** — MLflow runs (`mlflow.db`) and artifacts live in the container's writable layer. `make compose-stop` / `make compose-start` preserve state. **Do not run `docker compose down` or rebuild the image** unless you want to wipe all MLflow data — there are no volumes backing this up.
+
+### 3. Generate synthetic onboarding data
+
+```bash
+make data
+# uv run fraud-onboarding generate-data --rows 50000 --out data/raw/onboarding.parquet
+```
+
+### 4. Train a model
+
+```bash
+make train
+# uv run fraud-onboarding train --data data/raw/onboarding.parquet
+```
+
+This will:
+- Apply a temporal train/val/test split.
+- Train a logistic-regression baseline and a calibrated XGBoost model.
+- Log metrics, parameters, plots, and a model card to MLflow.
+- Register the calibrated XGBoost model in the MLflow Model Registry as `fraud_onboarding` and tag it with the `@challenger` alias.
+
+Promote `@challenger` to `@champion` (the alias the serving app loads) with:
+
+```bash
+uv run fraud-onboarding promote --yes
+# or: make promote
+```
+
+This rotates the prior `@champion` to `@previous` and clears `@challenger`.
+
+### 5. Serve
+
+```bash
+cp .env.example .env  # then edit API_BEARER_TOKEN
+make serve
+```
+
+Test:
+
+```bash
+curl -X POST http://localhost:8000/score \
+  -H "Authorization: Bearer <your token>" \
+  -H "Content-Type: application/json" \
+  -d @tests/fixtures/sample_application.json
+```
+
+### 6. Run tests / lint / typecheck
+
+```bash
+make test
+make lint
+make typecheck
+```
+
+## Architecture
+
+```
+client ──► FastAPI /score ──► OnboardingApplication (pydantic)
+                │                          │
+                │                          ▼
+                │                  feature pipeline (sklearn ColumnTransformer)
+                │                          │
+                │                          ▼
+                │                  calibrated XGBoost classifier
+                │                          │
+                │                          ▼
+                ▼                  risk_score (calibrated) ──► decision bands
+   structured JSON logs + Prometheus metrics
+```
+
+Models are loaded from the MLflow registry at startup via `models:/<MODEL_NAME>@<MODEL_ALIAS>` (default alias: `champion`). Threshold tags (`review_threshold`, `reject_threshold`) travel with the version and are read at load time.
+
+## Champion / challenger workflow
+
+The registry uses **aliases** (not the deprecated stages) to manage rollout:
+
+| Alias | Meaning |
+|-------|---------|
+| `@champion` | The version currently served by the app. |
+| `@challenger` | The most recent training run, awaiting promotion. |
+| `@previous` | The prior champion, kept for quick rollback. |
+
+- Training sets `@challenger` automatically; it never auto-promotes.
+- `fraud-onboarding promote [--version N] [--keep-challenger] [--yes]` moves `@champion` (and rotates the old champion to `@previous`). Without `--version`, the version currently carrying `@challenger` is promoted.
+- Rolling back is just `fraud-onboarding promote --version <previous version> --yes`.
+
+### Verifying a champion/challenger rollout end-to-end
+
+These steps are run by a human against a live MLflow + app (not by automated tests):
+
+1. `make compose-up` — MLflow + app start; `/ready` returns 503 until a `@champion` exists.
+2. `MLFLOW_TRACKING_URI=http://localhost:5555 uv run fraud-onboarding generate-data` then `... train`. Confirm in the MLflow UI that the new version carries the `@challenger` alias.
+3. `uv run fraud-onboarding promote --yes`. Confirm `@champion` is now on the new version, the prior champion (if any) moved to `@previous`, and `@challenger` is cleared.
+4. `docker compose restart app`; verify `/ready` returns 200 with `model_version` matching the promoted version and `/score` returns a decision.
+5. **Negative path**: with only `@challenger` set, `/ready` stays 503 and the app logs `model_load_failed` — the intended safety property.
+6. **Tag propagation**: confirm `/score` decision bands reflect the `review_threshold` / `reject_threshold` model-version tags set at training time, not the 0.3 / 0.7 fallback defaults.
+
+### One-time migration from stages
+
+If the local MLflow SQLite DB has versions sitting in `Staging`, set the `@champion` alias on the version you want served — either via the MLflow UI (Aliases column on the registered model page) or:
+
+```bash
+mlflow models set-alias --name fraud_onboarding --alias champion --version <N>
+```
+
+The old stage labels are ignored by the new loader.
+
+## Decision bands
+
+The training pipeline picks two thresholds from the validation set using a cost matrix
+(`cost_fn`, `cost_fp_review`, `cost_fp_reject`):
+
+- `score < review_threshold` → **approve**
+- `review_threshold <= score < reject_threshold` → **review** (route to human analyst)
+- `score >= reject_threshold` → **reject**
+
+Override via `REVIEW_THRESHOLD` / `REJECT_THRESHOLD` env vars.
+
+## Layout
+
+```
+src/fraud_onboarding/
+  config.py            # pydantic-settings
+  schema.py            # OnboardingApplication, ScoreRequest, ScoreResponse
+  data/                # synthetic generator + temporal split
+  features/            # derived features + ColumnTransformer
+  models/              # baseline LR, XGBoost
+  training/            # train.py, evaluate.py, threshold.py
+  serving/             # FastAPI app, MLflow loader, auth
+  cli.py               # `fraud-onboarding` typer CLI
+tests/                 # pytest suite
+Dockerfile
+pyproject.toml
+```
+
+## Docker
+
+The full stack — MLflow tracking server + FastAPI app — is orchestrated by `docker-compose.yml` at the repo root.
+
+```bash
+make compose-up      # builds the app image (first time) and starts both containers
+make compose-stop    # halts containers; state preserved
+make compose-start   # resumes them
+```
+
+How the two containers find each other:
+
+- The `app` container reaches MLflow via Docker DNS at `http://mlflow:5000` — `mlflow` is the compose service name, `5000` is the container-internal port.
+- Host port **5555** maps to container port **5000** (`"5555:5000"` in compose), so you can hit `http://localhost:5555` from your browser or from `make train` on the host.
+- The MLflow image is `ghcr.io/mlflow/mlflow:v3.10.1`; the Python client is pinned to `mlflow>=3.10,<3.11` in `pyproject.toml` so the client and server speak the same protocol version.
+
+### Verify the MLflow server
+
+After upgrading the image or first bringing up the stack, confirm the server is healthy and reachable:
+
+```bash
+docker compose pull mlflow                  # fetch the pinned v3.10.1 image
+make compose-up                             # or `make compose-start` if already created
+make compose-status                         # mlflow service should report `healthy`
+curl -sf http://localhost:5555/health       # manual health check from the host
+```
+
+Then open <http://localhost:5555> in a browser — the MLflow UI should load. Optionally run `make train` end-to-end to confirm the client (`mlflow>=3.10,<3.11`) and the server speak the same protocol and a run + registered model appear in the UI.
+
+## Production notes
+
+- **Auth:** rotate `API_BEARER_TOKEN` and front the service with mTLS or an API gateway.
+- **PII:** the structured logger only logs the *hashed* `application_id`, model version, latency, and decision — never the raw payload.
+- **Calibration:** the headline model is isotonic-calibrated against the validation fold so `risk_score` is a probability you can threshold or layer with rules.
+- **Fairness:** training logs a fairness slice report across `channel` and `state` — review before promoting any `@challenger` to `@champion`.
