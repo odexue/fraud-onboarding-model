@@ -1,10 +1,12 @@
 .PHONY: install data train promote serve reload-model test lint typecheck format \
-	compose-up compose-start compose-stop compose-logs compose-status clean
+	net up mlflow-up mlflow-start mlflow-stop mlflow-down mlflow-logs mlflow-status \
+	app-up app-start app-stop app-down app-logs app-status clean
 
 UV ?= uv
 PORT ?= 8000
 HOST ?= localhost
 API_BEARER_TOKEN ?= change-me-in-production
+MLFLOW_COMPOSE ?= docker compose -f docker-compose.mlflow.yml
 
 install:
 	$(UV) sync --all-extras
@@ -39,20 +41,53 @@ format:
 typecheck:
 	$(UV) run mypy src
 
-compose-up:
+# Shared network the two independent stacks join. Idempotent — safe to re-run.
+net:
+	docker network create fraud-net 2>/dev/null || true
+
+# MLflow tracking server — its own Compose project, independent, long-lived.
+mlflow-up: net
+	$(MLFLOW_COMPOSE) up -d
+
+mlflow-start:
+	$(MLFLOW_COMPOSE) start
+
+mlflow-stop:
+	$(MLFLOW_COMPOSE) stop
+
+# Removes the MLflow container. There is no volume, so this WIPES mlflow.db +
+# artifacts. Use mlflow-stop/mlflow-start to preserve state.
+mlflow-down:
+	$(MLFLOW_COMPOSE) down
+
+mlflow-logs:
+	$(MLFLOW_COMPOSE) logs -f
+
+mlflow-status:
+	$(MLFLOW_COMPOSE) ps
+
+# Serving app — its own Compose project, independent of MLflow.
+app-up: net
 	docker compose up -d
 
-compose-start:
+app-start:
 	docker compose start
 
-compose-stop:
+app-stop:
 	docker compose stop
 
-compose-logs:
+# Removes only the app container; MLflow is untouched.
+app-down:
+	docker compose down
+
+app-logs:
 	docker compose logs -f
 
-compose-status:
+app-status:
 	docker compose ps
+
+# Convenience: bring up the whole stack (MLflow first, then the app).
+up: mlflow-up app-up
 
 clean:
 	rm -rf .pytest_cache .ruff_cache .mypy_cache .coverage htmlcov

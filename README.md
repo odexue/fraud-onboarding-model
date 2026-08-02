@@ -18,19 +18,29 @@ uv sync --all-extras
 
 ### 2. Bring up the stack (MLflow + serving app)
 
-The MLflow tracking server runs as the official `ghcr.io/mlflow/mlflow:v3.10.1` container. The FastAPI app runs alongside it, reaching MLflow over the Docker network.
+MLflow and the serving app run as **two independent Compose projects** that share
+an external Docker network (`fraud-net`), so each has its own lifecycle — you can
+rebuild or restart the app without touching the running MLflow server, and vice
+versa. The MLflow tracking server runs as the official
+`ghcr.io/mlflow/mlflow:v3.10.1` container; the FastAPI app reaches it over the
+shared network at `http://mlflow:5000`.
 
 ```bash
-make compose-up      # create + start containers (first time)
-make compose-start   # resume after a stop (non-destructive)
-make compose-stop    # halt without removing — state survives
-make compose-logs    # follow logs
-make compose-status  # docker compose ps
+make up            # bring up both stacks (creates fraud-net, then MLflow, then app)
+
+# ...or manage each stack independently:
+make mlflow-up     # MLflow only  (docker-compose.mlflow.yml)
+make app-up        # app only     (docker-compose.yml)
+
+make mlflow-stop   make app-stop     # halt without removing — state survives
+make mlflow-start  make app-start    # resume after a stop
+make mlflow-logs   make app-logs     # follow logs
+make mlflow-status make app-status   # docker compose ps
 ```
 
 Open the MLflow UI at <http://localhost:5555>.
 
-> **State warning** — MLflow runs (`mlflow.db`) and artifacts live in the container's writable layer. `make compose-stop` / `make compose-start` preserve state. **Do not run `docker compose down` or rebuild the image** unless you want to wipe all MLflow data — there are no volumes backing this up.
+> **State warning** — MLflow runs (`mlflow.db`) and artifacts live in the container's writable layer; there are no volumes backing this up. `make mlflow-stop` / `make mlflow-start` preserve state. **`make mlflow-down` (or `docker compose -f docker-compose.mlflow.yml down`) or rebuilding the MLflow image wipes all MLflow data.** Because the stacks are now independent, `make app-down` and app rebuilds no longer affect MLflow.
 
 ### 3. Generate synthetic onboarding data
 
@@ -121,7 +131,7 @@ The registry uses **aliases** (not the deprecated stages) to manage rollout:
 
 These steps are run by a human against a live MLflow + app (not by automated tests):
 
-1. `make compose-up` — MLflow + app start; `/ready` returns 503 until a `@champion` exists.
+1. `make up` — MLflow + app start (or `make mlflow-up && make app-up`); `/ready` returns 503 until a `@champion` exists.
 2. `MLFLOW_TRACKING_URI=http://localhost:5555 uv run fraud-onboarding generate-data` then `... train`. Confirm in the MLflow UI that the new version carries the `@challenger` alias.
 3. `uv run fraud-onboarding promote --yes`. Confirm `@champion` is now on the new version, the prior champion (if any) moved to `@previous`, and `@challenger` is cleared.
 4. `docker compose restart app`; verify `/ready` returns 200 with `model_version` matching the promoted version and `/score` returns a decision.
@@ -168,18 +178,26 @@ pyproject.toml
 
 ## Docker
 
-The full stack — MLflow tracking server + FastAPI app — is orchestrated by `docker-compose.yml` at the repo root.
+The stack is split across **two Compose projects** at the repo root so their
+lifecycles are independent:
+
+- `docker-compose.mlflow.yml` — the MLflow tracking server (project `fraud-mlflow`).
+- `docker-compose.yml` — the FastAPI app (project `fraud-app`).
+
+They join a shared external Docker network, `fraud-net`, which the `make` targets
+create idempotently.
 
 ```bash
-make compose-up      # builds the app image (first time) and starts both containers
-make compose-stop    # halts containers; state preserved
-make compose-start   # resumes them
+make mlflow-up       # start MLflow (long-lived); leave it running
+make app-up          # build the app image (first time) and start the app
+make app-down        # remove the app container — MLflow keeps running
+make mlflow-stop     # halt MLflow; state preserved (make mlflow-start to resume)
 ```
 
 How the two containers find each other:
 
-- The `app` container reaches MLflow via Docker DNS at `http://mlflow:5000` — `mlflow` is the compose service name, `5000` is the container-internal port.
-- Host port **5555** maps to container port **5000** (`"5555:5000"` in compose), so you can hit `http://localhost:5555` from your browser or from `make train` on the host.
+- Both services attach to the external `fraud-net` network. Even though they live in separate Compose projects, Compose registers each service's name as a network alias, so the `app` container still reaches MLflow via Docker DNS at `http://mlflow:5000` — `mlflow` is the compose service name, `5000` is the container-internal port.
+- Host port **5555** maps to container port **5000** (`"5555:5000"` in `docker-compose.mlflow.yml`), so you can hit `http://localhost:5555` from your browser or from `make train` on the host.
 - The MLflow image is `ghcr.io/mlflow/mlflow:v3.10.1`; the Python client is pinned to `mlflow>=3.10,<3.11` in `pyproject.toml` so the client and server speak the same protocol version.
 
 ### Verify the MLflow server
@@ -187,10 +205,10 @@ How the two containers find each other:
 After upgrading the image or first bringing up the stack, confirm the server is healthy and reachable:
 
 ```bash
-docker compose pull mlflow                  # fetch the pinned v3.10.1 image
-make compose-up                             # or `make compose-start` if already created
-make compose-status                         # mlflow service should report `healthy`
-curl -sf http://localhost:5555/health       # manual health check from the host
+docker compose -f docker-compose.mlflow.yml pull   # fetch the pinned v3.10.1 image
+make mlflow-up                                      # or `make mlflow-start` if already created
+make mlflow-status                                  # mlflow service should report `healthy`
+curl -sf http://localhost:5555/health              # manual health check from the host
 ```
 
 Then open <http://localhost:5555> in a browser — the MLflow UI should load. Optionally run `make train` end-to-end to confirm the client (`mlflow>=3.10,<3.11`) and the server speak the same protocol and a run + registered model appear in the UI.
