@@ -47,6 +47,7 @@ def settings_no_mlflow(monkeypatch: pytest.MonkeyPatch) -> Iterator[Settings]:
 
     monkeypatch.setenv("MLFLOW_TRACKING_URI", "file:./mlruns_test_unused")
     monkeypatch.setenv("API_BEARER_TOKEN", "test-token")
+    monkeypatch.setenv("TRACING_ENABLED", "false")
     get_settings.cache_clear()
     yield get_settings()
     get_settings.cache_clear()

@@ -19,6 +19,8 @@ class Settings(BaseSettings):
     mlflow_tracking_uri: str = "http://localhost:5555"
     mlflow_experiment_name: str = "fraud_onboarding"
 
+    tracing_enabled: bool = True
+
     model_name: str = "fraud_onboarding"
     model_alias: str = "champion"
     challenger_alias: str = "challenger"

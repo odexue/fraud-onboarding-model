@@ -159,6 +159,94 @@ The training pipeline picks two thresholds from the validation set using a cost 
 
 Override via `REVIEW_THRESHOLD` / `REJECT_THRESHOLD` env vars.
 
+## Leaving human feedback in the MLflow UI
+
+Every scoring request is emitted as an **MLflow trace** in the `fraud_onboarding`
+experiment. A fraud analyst reviewing a flagged application opens that trace in the
+MLflow UI and records their verdict as a **feedback assessment** — human ground-truth
+we can later measure the model against. No REST endpoint is involved; feedback is
+entered in the UI.
+
+Tracing is on by default (`TRACING_ENABLED=true`); set `TRACING_ENABLED=false` to
+turn it off. Scoring never blocks on the tracking server — if MLflow is unreachable,
+the response still returns with `trace_id: null`.
+
+**Prerequisites:** MLflow and the app are running (`make mlflow-up && make serve`),
+and the MLflow UI is reachable at <http://localhost:5555> (host port from
+`docker-compose.mlflow.yml`; it maps to the value of `MLFLOW_TRACKING_URI`).
+
+### Step 1 — score an application and grab its `trace_id`
+
+```bash
+curl -X POST http://localhost:8000/score \
+  -H "Authorization: Bearer <your token>" \
+  -H "Content-Type: application/json" \
+  -d @tests/fixtures/sample_application.json
+```
+
+The JSON response now includes a `trace_id`:
+
+```json
+{
+  "application_id": "app-123",
+  "risk_score": 0.82,
+  "decision": "reject",
+  "model_name": "fraud_onboarding",
+  "model_version": "3",
+  "trace_id": "tr-8fdbf409a92e3e8bc44a86e3bfd2e87c"
+}
+```
+
+### Step 2 — open the trace
+
+In the MLflow UI (<http://localhost:5555>), select the **`fraud_onboarding`**
+experiment and open the **Traces** tab. Find the row by pasting the `trace_id`,
+or filter on a trace tag in the search box, e.g.:
+
+```
+tags.decision = 'reject'
+tags.application_id_hash = '<hash from the logs>'
+```
+
+Click the trace to open its detail view.
+
+### Step 3 — read the context
+
+The `score` span shows the inputs (`application_id_hash` — the **hashed** id, never
+raw PII) and outputs (`risk_score`, `decision`). The trace tags carry `decision`,
+`model_name`, `model_version`, `application_id_hash`, and `risk_score` so you know
+exactly what the model saw and decided.
+
+### Step 4 — add your feedback
+
+In the trace detail's **Assessments** panel, add a feedback assessment:
+
+| Field | Value |
+| --- | --- |
+| **Name** | `analyst_verdict` |
+| **Value** | `confirmed_fraud`, `legitimate`, or `inconclusive` |
+| **Rationale** | free text, e.g. *"synthetic identity; device seen on 12 prior apps"* |
+
+The source is recorded as **Human**. Save — the assessment now appears on the trace.
+
+### Step 5 — use it
+
+Feedback assessments are queryable with the client API, so analyst verdicts become
+an eval set for tracking model quality over time:
+
+```python
+import mlflow
+traces = mlflow.search_traces(
+    experiment_names=["fraud_onboarding"],
+    filter_string="tags.decision = 'reject'",
+)
+# each trace's `.info.assessments` holds the analyst_verdict feedback
+```
+
+> If a `/score` response has `trace_id: null`, tracing is disabled
+> (`TRACING_ENABLED=false`) or the tracking server was unreachable when the request
+> was scored — the application won't appear in the Traces tab.
+
 ## Layout
 
 ```
@@ -169,7 +257,7 @@ src/fraud_onboarding/
   features/            # derived features + ColumnTransformer
   models/              # baseline LR, XGBoost
   training/            # train.py, evaluate.py, threshold.py
-  serving/             # FastAPI app, MLflow loader, auth
+  serving/             # FastAPI app, MLflow loader, auth, tracing
   cli.py               # `fraud-onboarding` typer CLI
 tests/                 # pytest suite
 Dockerfile

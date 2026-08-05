@@ -34,6 +34,7 @@ from fraud_onboarding.schema import (
 )
 from fraud_onboarding.serving.auth import require_bearer
 from fraud_onboarding.serving.loader import LoadedModel, load_model
+from fraud_onboarding.serving.tracing import configure_tracing, emit_score_trace
 
 LOGGER = logging.getLogger("fraud_onboarding.serving")
 
@@ -161,6 +162,15 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
+        if settings.tracing_enabled:
+            try:
+                configure_tracing(settings)
+            except Exception as exc:  # pragma: no cover - tracing is best-effort
+                LOGGER.warning(
+                    "tracing_configuration_failed",
+                    extra={"error": str(exc)},
+                    exc_info=True,
+                )
         try:
             loaded = _do_load()
             LOGGER.info(
@@ -204,14 +214,25 @@ def create_app(
             decision = state.decide(float(score_))
             metrics["score_hist"].observe(float(score_))
             metrics["decision_count"].labels(decision=decision.value).inc()
+            application_id = str(df.iloc[i]["application_id"])
+            trace_id: str | None = None
+            if settings.tracing_enabled:
+                trace_id = emit_score_trace(
+                    application_id_hash=_hash_app_id(application_id),
+                    risk_score=float(score_),
+                    decision=decision.value,
+                    model_name=state.loaded.model_name,
+                    model_version=state.loaded.model_version,
+                )
             responses.append(
                 ScoreResponse(
-                    application_id=str(df.iloc[i]["application_id"]),
+                    application_id=application_id,
                     risk_score=float(score_),
                     decision=decision,
                     model_name=state.loaded.model_name,
                     model_version=state.loaded.model_version,
                     reason_codes=reasons[i] if i < len(reasons) else [],
+                    trace_id=trace_id,
                 )
             )
         return responses
@@ -293,6 +314,7 @@ def create_app(
                 "risk_score": result.risk_score,
                 "decision": result.decision.value,
                 "model_version": result.model_version,
+                "trace_id": result.trace_id,
                 "latency_ms": latency * 1000,
             },
         )

@@ -182,6 +182,48 @@ def test_reload_failure_returns_503_and_preserves_state(
         )
 
 
+def test_score_trace_id_null_when_tracing_disabled(client: TestClient) -> None:
+    resp = client.post(
+        "/score",
+        json=_payload(),
+        headers={"Authorization": "Bearer test-token"},
+    )
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["trace_id"] is None
+
+
+def test_score_returns_trace_id_when_tracing_enabled(
+    tmp_path, monkeypatch, loaded_model_factory
+) -> None:
+    import mlflow
+
+    monkeypatch.setenv("MLFLOW_TRACKING_URI", f"file:{tmp_path / 'mlruns'}")
+    monkeypatch.setenv("API_BEARER_TOKEN", "test-token")
+    monkeypatch.setenv("TRACING_ENABLED", "true")
+    get_settings.cache_clear()
+
+    app = create_app(settings=get_settings(), model_loader=loaded_model_factory)
+    with TestClient(app) as c:
+        resp = c.post(
+            "/score",
+            json=_payload(),
+            headers={"Authorization": "Bearer test-token"},
+        )
+        assert resp.status_code == 200, resp.text
+        body = resp.json()
+        trace_id = body["trace_id"]
+        assert trace_id is not None
+
+        trace = mlflow.get_trace(trace_id)
+        tags = trace.info.tags or {}
+        assert tags["decision"] == body["decision"]
+        # Only the hashed application id is on the trace, never the raw id / PII.
+        assert "application_id_hash" in tags
+        assert tags["application_id_hash"] != _payload()["application_id"]
+
+    get_settings.cache_clear()
+
+
 def test_metrics_endpoint(client: TestClient) -> None:
     client.post(
         "/score",

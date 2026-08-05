@@ -98,6 +98,11 @@ class ScoreResponse(BaseModel):
     model_name: str
     model_version: str
     reason_codes: list[ReasonCode] = Field(default_factory=list)
+    trace_id: str | None = Field(
+        default=None,
+        description="MLflow trace id for this scoring event; open it in the MLflow UI to "
+        "leave human feedback. Null when tracing is disabled or unavailable.",
+    )
 
 
 class BatchScoreRequest(BaseModel):
